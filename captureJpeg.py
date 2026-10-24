@@ -10,6 +10,7 @@ import ctypes
 import json
 import multiprocessing as mp
 import subprocess
+import threading
 
 # ─────────────────────────────────────────────
 #  GLOBAL SETTINGS
@@ -41,7 +42,7 @@ PREVIEW_W, PREVIEW_H = 480, 360
 
 # Send rate is fixed — not user-adjustable — so the pipeline behaves the
 # same way every time instead of being a variable someone has to tune.
-BASE_FPS = 45
+BASE_FPS = 40
 
 # When the (post-processing) frame is bit-for-bit identical to the last one
 # we sent, nothing is encoded or transmitted. To keep the ESP's stream alive
@@ -49,6 +50,16 @@ BASE_FPS = 45
 # this rate while the screen is static.
 KEEPALIVE_FPS        = 2
 KEEPALIVE_INTERVAL_S = 1.0 / KEEPALIVE_FPS
+
+# Keepalive mode (skip identical frames, resend at KEEPALIVE_FPS) is only
+# entered once the screen has been absolutely identical for longer than this.
+# Before that, every frame is sent at the full rate, even if identical.
+STATIC_BEFORE_KEEPALIVE_S = 3.0
+
+# While in keepalive mode (static screen) the capture and main loops idle at
+# this rate instead of BASE_FPS. A change on screen is noticed within
+# 1/IDLE_FPS seconds, then everything returns to full rate.
+IDLE_FPS = 20
 
 # Local preview window refresh rate. Independent of the send rate.
 PREVIEW_FPS = 24
@@ -810,6 +821,73 @@ def _pct_ratio(val_str, lo, hi, reverse=False):
 # ─────────────────────────────────────────────
 #  PER-ESP INSTANCE (runs in its own process)
 # ─────────────────────────────────────────────
+class LatestGrabber(threading.Thread):
+    """Grabs the monitor continuously on its own thread and keeps only the
+    newest frame. The GDI grab (~13 ms) releases the GIL, so it overlaps with
+    the main loop's resize / encode / send instead of adding to it."""
+
+    def __init__(self, monitor):
+        super().__init__(daemon=True)
+        self._monitor = dict(monitor)
+        self._cv = threading.Condition()
+        self._seq = 0
+        self._raw = None
+        self._mon = None
+        self._interval = 1.0 / BASE_FPS
+        self._run = True
+
+    def set_monitor(self, monitor):
+        with self._cv:
+            self._monitor = dict(monitor)
+            self._raw = None          # drop frames from the old monitor
+            self._seq += 1
+
+    def set_interval(self, seconds):
+        self._interval = seconds
+
+    def latest(self, timeout=0.2):
+        with self._cv:
+            if self._raw is None:
+                self._cv.wait(timeout)
+            return self._seq, self._mon, self._raw
+
+    def stop(self):
+        self._run = False
+
+    def run(self):
+        sct = mss.mss()               # mss handles are per-thread
+        try:
+            while self._run:
+                t0 = time.perf_counter()
+                with self._cv:
+                    mon = self._monitor
+                try:
+                    img = sct.grab(mon)
+                    raw = np.frombuffer(img.raw, dtype=np.uint8).reshape((img.height, img.width, 4))
+                    # The expensive full-resolution resize happens HERE, off the
+                    # main loop. What is stored is already the small BGR frame.
+                    sw, sh = (ESP_H, ESP_W) if img.height > img.width else (ESP_W, ESP_H)
+                    small = cv2.cvtColor(
+                        cv2.resize(raw, (sw, sh), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGRA2BGR)
+                except Exception:
+                    time.sleep(0.01)
+                    continue
+                with self._cv:
+                    if mon is self._monitor:   # monitor not switched mid-grab
+                        self._raw, self._mon = small, mon
+                        self._seq += 1
+                        self._cv.notify_all()
+                # Paced, not flat out: never grab faster than the main loop
+                # needs (and much slower while the screen is static).
+                rest = self._interval - (time.perf_counter() - t0)
+                if rest > 0:
+                    time.sleep(rest)
+        finally:
+            try: sct.close()
+            except Exception: pass
+
+
 def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
     """Entry point for a subprocess dedicated to one ESP. Owns its own
     window, socket and monitor selection.
@@ -879,11 +957,15 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
     # Capture happens on demand, in THIS thread (mss/GDI handles are
     # per-thread, so the instance must be created where it is used).
-    sct = mss.mss()
+    grabber = LatestGrabber(monitor_info)
+    grabber.start()
+    base_seq, base_small = -1, None
+    last_change_ts = time.perf_counter()
+    idle_mode = False
 
     m_left, m_top, m_w, m_h = monitor_info.get("left", 0), monitor_info.get("top", 0), monitor_info.get("width", ESP_W), monitor_info.get("height", ESP_H)
 
-    esp_state = {"stats": {}, "dirty": False}   # dirty = new ESP stats packet since last overlay draw
+    esp_state = {"stats": {}, "dirty": False, "ts": 0.0, "n": 0}   # dirty = new ESP stats packet since last overlay draw
     last_debug_send = 0.0
     last_touch_send = 0.0
     last_frame_bytes = {"bytes": 0, "encode_s": 0.0, "send_s": 0.0, "auto_pacing_s": 0.0, "paced_frames": 0, "send_interval_s": 0.0, "quality_fallback": 0, "frame_quality": 0}
@@ -932,6 +1014,10 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
     last_debug_state = None
     last_cap_err_print = 0.0
 
+    # ── Per-stage profiler (printed once a second to the console) ──
+    prof = {"grab": 0.0, "resize": 0.0, "cmp_enc_send": 0.0, "preview": 0.0, "key": 0.0,
+            "top": 0.0, "pre": 0.0, "over": 0.0, "n": 0}
+
     def drain_socket():
         """Read every pending packet. Called from the socket-wait, so it runs
         the moment something arrives rather than once per frame."""
@@ -946,6 +1032,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             if len(data) > 2 and data[0] == 0xAB:
                 esp_state["stats"] = parse_esp_stats(data[2:].decode('utf-8', errors='ignore'))
                 esp_state["dirty"] = True
+                esp_state["ts"] = time.perf_counter()
+                esp_state["n"] += 1
             elif len(data) == 9 and data[0] == 0xAA and data[1] == 0xDD:
                 if touch_state == 1:
                     ev_x = (data[5] << 8) | data[6]
@@ -961,6 +1049,10 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
     def wait_until(deadline):
         """Sleep until `deadline`, but wake instantly when a packet arrives.
         select() blocks in the kernel, so this costs no CPU while waiting."""
+        # Always drain once, even when we're already behind schedule. Before,
+        # a loop running over budget returned immediately and never read the
+        # socket, so stats (and touch) packets piled up unread.
+        drain_socket()
         while True:
             remaining = deadline - time.perf_counter()
             if remaining <= 0.0005:
@@ -975,8 +1067,11 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
     try:
         while True:
+            t_top = time.perf_counter()
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1: break
             t_start = time.perf_counter()
+            prof["top"] += t_start - t_top
+            frame_interval = 1.0 / (IDLE_FPS if idle_mode else BASE_FPS)
             deadline = max(prev_deadline + frame_interval, t_start)
             prev_deadline = deadline
 
@@ -996,6 +1091,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                             claimed_monitors.append(selected_display)
                     current_monitor_idx = selected_display
                     monitor_info = target_mon
+                    grabber.set_monitor(target_mon)
+                    base_small = None
                     m_left, m_top, m_w, m_h = monitor_info["left"], monitor_info["top"], monitor_info["width"], monitor_info["height"]
                     prev_cmp = None        # new screen: never treat it as "identical"
                 else:
@@ -1036,14 +1133,18 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             # are resized to the *rotated* target shape (240x320) so one cheap
             # rotate of the small image finishes the job.
             frame_small = None
+            _p0 = _p1 = _p2 = time.perf_counter()
+            prof["pre"] += _p0 - t_start
             try:
-                sct_img = sct.grab(monitor_info)
-                raw = np.frombuffer(sct_img.raw, dtype=np.uint8).reshape((sct_img.height, sct_img.width, 4))
+                g_seq, _g_mon, g_small = grabber.latest()
+                _p1 = time.perf_counter()
+                if g_small is None:
+                    raise RuntimeError("no frame captured yet")
                 portrait = m_h > m_w
                 small_w, small_h = (ESP_H, ESP_W) if portrait else (ESP_W, ESP_H)
-                small = cv2.cvtColor(
-                    cv2.resize(raw, (small_w, small_h), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGRA2BGR)
+                # Already resized by the grabber thread; copy so the cursor
+                # ring is drawn on our own buffer.
+                small = g_small.copy()
 
                 # Cursor ring, drawn on the small image. Radii are scaled by the
                 # same shrink factor the old full-res ring went through, so it
@@ -1076,6 +1177,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 if portrait:
                     small = cv2.rotate(small, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 frame_small = small
+                _p2 = time.perf_counter()
             except Exception as exc:
                 # A failed grab (secure desktop, display change...) must not
                 # kill the loop — the window still has to keep pumping events.
@@ -1092,8 +1194,16 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                              and sharpen_steps == prev_sharpen
                              and cv2.norm(frame_small, prev_cmp, cv2.NORM_INF) == 0.0)
                 keepalive_due = (now_p - last_send_ts) >= KEEPALIVE_INTERVAL_S
+                if not unchanged:
+                    last_change_ts = now_p
+                # Keepalive mode only after >3 s of absolutely identical frames;
+                # until then every frame is sent at the full rate.
+                static_long = unchanged and (now_p - last_change_ts) > STATIC_BEFORE_KEEPALIVE_S
+                if static_long != idle_mode:
+                    idle_mode = static_long
+                    grabber.set_interval(1.0 / (IDLE_FPS if idle_mode else BASE_FPS))
 
-                if unchanged and not keepalive_due:
+                if static_long and not keepalive_due:
                     skip_counter += 1
                 else:
                     prev_cmp, prev_sharpen = frame_small, sharpen_steps
@@ -1170,6 +1280,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                             under_threshold_streak = 0
                     # ─────────────────────────────────────────────
 
+            _p3 = time.perf_counter()
             # ── Loop / send FPS (1-second window) ──
             loop_counter += 1
             now_fps = time.perf_counter()
@@ -1180,6 +1291,14 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 skipped_last_s  = skip_counter
                 loop_counter = send_counter = skip_counter = 0
                 fps_last_ts = now_fps
+                if prof["n"]:
+                    n = prof["n"]
+                    print(f"[Prof {target_ip}] per-iter ms: grab {prof['grab']/n*1e3:.2f} | "
+                          f"resize+cursor {prof['resize']/n*1e3:.2f} | cmp+enc+send {prof['cmp_enc_send']/n*1e3:.2f} | "
+                          f"preview {prof['preview']/n*1e3:.2f} | waitKey {prof['key']/n*1e3:.2f} | "
+                          f"winprop {prof['top']/n*1e3:.2f} | pre {prof['pre']/n*1e3:.2f} | wait-overshoot {prof['over']/n*1e3:.2f}  "
+                          f"(loop {pc_fps_actual:.1f} fps, sent {send_fps_actual:.1f}, skipped {skipped_last_s})")
+                    for k in prof: prof[k] = 0 if k == "n" else 0.0
 
             # ─────────────────────────────────────────────
             #  PREVIEW (PREVIEW_FPS) + DEBUG OVERLAYS
@@ -1203,7 +1322,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 if debug_state == 1:
                     need_overlay = (overlay_cache is None or overlay_mode != 1
                                     or overlay_mon != current_monitor_idx
-                                    or esp_state["dirty"])
+                                    or esp_state["dirty"]
+                                    or (now_pv - overlay_ts) >= 0.5)   # keeps "stats age" ticking
                 elif debug_state == 2:
                     need_overlay = (overlay_cache is None or overlay_mode != 2
                                     or overlay_mon != current_monitor_idx
@@ -1231,6 +1351,16 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                         psram_str = latest_esp_stats.get('PSRAM', '?/?')
 
                         cv2.putText(overlay, target_ip, (10, 18), UI_FONT, 0.5, UI_TITLE_COL, 1, cv2.LINE_AA)
+                        # Diagnostic: how long since the last ESP stats packet
+                        # arrived. Climbing = ESP isn't sending (or packets are
+                        # lost); staying near 0 = packets arrive fine.
+                        if esp_state["ts"]:
+                            age = now_pv - esp_state["ts"]
+                            age_col = UI_OK if age < 1.0 else (UI_WARN if age < 3.0 else UI_ERR)
+                            age_txt = f"stats {age:.1f}s ago #{esp_state['n']}"
+                        else:
+                            age_col, age_txt = UI_ERR, "no stats yet"
+                        cv2.putText(overlay, age_txt, (190, 18), UI_FONT, 0.4, age_col, 1, cv2.LINE_AA)
                         cv2.putText(overlay, disp_txt, (PREVIEW_W - dw - 10, 18), UI_FONT, 0.42, UI_ACCENT, 1, cv2.LINE_AA)
                         cv2.line(overlay, (10, header_h), (PREVIEW_W - 10, header_h), UI_CARD_EDGE, 1, cv2.LINE_AA)
 
@@ -1356,7 +1486,15 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
             # waitKey must run every iteration or the window stops handling
             # events, even on iterations where nothing was redrawn.
+            _p4 = time.perf_counter()
             if cv2.waitKey(1) & 0xFF == ord('q'): break
+            _p5 = time.perf_counter()
+            prof["grab"] += _p1 - _p0
+            prof["resize"] += _p2 - _p1
+            prof["cmp_enc_send"] += _p3 - _p2
+            prof["preview"] += _p4 - _p3
+            prof["key"] += _p5 - _p4
+            prof["n"] += 1
 
             # ── Frame clock ──
             # Everything above is "work". Whatever is left of this frame's slot
@@ -1366,6 +1504,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             work_s = t_work_end - t_start
             wait_until(deadline)
             last_wait_s = max(0.0, time.perf_counter() - t_work_end)
+            prof["over"] += max(0.0, time.perf_counter() - deadline)
 
     except KeyboardInterrupt: pass
     finally:
@@ -1398,8 +1537,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             if current_monitor_idx in claimed_monitors:
                 claimed_monitors.remove(current_monitor_idx)
 
-        try: sct.close()
-        except Exception: pass
+        grabber.stop()
         cv2.destroyAllWindows()
         sock.close()
 
