@@ -11,6 +11,7 @@ import json
 import multiprocessing as mp
 import subprocess
 import threading
+import asyncio
 
 # ─────────────────────────────────────────────
 #  GLOBAL SETTINGS
@@ -18,7 +19,19 @@ import threading
 PORT         = 12345
 ESP_W, ESP_H = 320, 240
 WIFI_SSID = "Endmin"
-WIFI_PASS = "987654321"
+WIFI_PASS = "987654321"       # 8-63 ASCII characters; must match the ESP config
+
+# The PC brings up the network the ESP joins (Windows only, via WinRT).
+# It never touches the PC's current Wi-Fi: it only starts a hotspot that is not
+# already running, and never stops or restarts one that is.
+#   "auto"           Mobile Hotspot while the PC has a connection to attach it
+#                    to, otherwise a Wi-Fi Direct legacy AP (needs no connection)
+#   "mobile_hotspot" Mobile Hotspot only
+#   "wifi_direct"    Wi-Fi Direct legacy AP only
+#   "off"            do nothing; start a hotspot yourself (the old flow)
+HOTSPOT_BACKEND = "auto"
+HOTSPOT_BAND    = "2.4"       # "2.4" | "5" | "auto" (Mobile Hotspot only)
+HOTSPOT_CHECK_S = 10.0        # watchdog period: restart the hotspot if it went off
 
 # The encoder always targets the max-quality preset; quality still drops
 # automatically when frames exceed the byte budget.
@@ -133,50 +146,248 @@ def get_mouse_pos():
     return 0, 0
 
 
-def ensure_wifi_hotspot():
-    """Support the original working flow: the user starts the hotspot manually.
+# ─────────────────────────────────────────────
+#  WINDOWS HOTSPOT (embedded)
+# ─────────────────────────────────────────────
+# >>> WINDOWS HOTSPOT BEGIN
+# HARD RULE for this whole section: never disturb the PC's current Wi-Fi.
+#   * it only READS the connection list;
+#   * it only ever STARTS a hotspot that is not already running;
+#   * it never stops, restarts or reconfigures a hotspot that is up, never calls
+#     netsh, never touches WLAN profiles or adapters;
+#   * every failure is caught and printed, the stream keeps going regardless.
+# Called from discovery_main(): once at start-up, then every HOTSPOT_CHECK_S as a
+# watchdog (if Windows switches the hotspot off, the next tick starts it again).
+#
+# Two ways to bring the ESP's network up, both through Windows' own WinRT API:
+#   Mobile Hotspot   SSID / password / band are configurable, but Windows only
+#                    allows it while the PC has some connection to attach it to.
+#   Wi-Fi Direct     "legacy AP" mode: the PC becomes a group owner that a plain
+#                    Wi-Fi client (the ESP) joins with SSID + password. Needs no
+#                    existing connection. The API has no band setting, the
+#                    driver picks the channel. Mobile Hotspot takes precedence
+#                    over it, so the two are never run together.
 
-    Windows' "Mobile hotspot" / "Hosted Network" feature is not the same as the
-    low-level netsh hostednetwork API. Many laptops explicitly report that the
-    hostednetwork API is unsupported even though the user can still create a
-    hotspot manually in Settings. For this project, the reliable behavior is to
-    leave hotspot creation to the user and simply proceed when the network is up.
-    """
-    if os.name != 'nt':
+_WINRT_INSTALL_HINT = (
+    "pip install winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections "
+    "winrt-Windows.Networking.Connectivity winrt-Windows.Networking.NetworkOperators "
+    "winrt-Windows.Devices.WiFiDirect winrt-Windows.Security.Credentials")
+
+# Enum values from the Windows API (plain integers, so nothing depends on how the
+# Python projection spells the members).
+_HS_BAND = {"auto": 0, "2.4": 1, "5": 2}    # TetheringWiFiBand
+_TETHER_ON = 1                              # TetheringOperationalState.On
+_TETHER_IN_TRANSITION = 3                   # TetheringOperationalState.InTransition
+_TETHER_OK = 0                              # TetheringOperationStatus.Success
+_CONN_LOCAL_ACCESS = 1                      # NetworkConnectivityLevel.LocalAccess
+_WFD_STARTED = 1                            # WiFiDirectAdvertisementPublisherStatus.Started
+
+
+class WindowsHotspot:
+    def __init__(self, ssid, password, backend, band):
+        self.ssid, self.password = ssid, password
+        self.backend, self.band = backend, band
+        self._wfd_pub = None        # live Wi-Fi Direct publisher; must stay referenced
+        self._said = set()          # messages already printed once
+        self._last_ips = None
+        self._tether = None         # (NetworkInformation, TetheringManager, TetheringWiFiBand)
+        self._wfd = None            # (WiFiDirectAdvertisementPublisher, PasswordCredential)
+        # Imported lazily so the capture worker processes (spawned from this
+        # module) don't pay for WinRT they never use.
+        try:
+            from winrt.windows.networking.connectivity import NetworkInformation
+            from winrt.windows.networking.networkoperators import (
+                NetworkOperatorTetheringManager, TetheringWiFiBand)
+            self._tether = (NetworkInformation, NetworkOperatorTetheringManager, TetheringWiFiBand)
+        except Exception:
+            pass
+        try:
+            from winrt.windows.devices.wifidirect import WiFiDirectAdvertisementPublisher
+            from winrt.windows.security.credentials import PasswordCredential
+            self._wfd = (WiFiDirectAdvertisementPublisher, PasswordCredential)
+        except Exception:
+            pass
+        if self._tether is None and self._wfd is None:
+            print("[Hotspot] WinRT Python packages are missing, so the hotspot cannot be "
+                  "started from here. Start it manually, or run:\n    " + _WINRT_INSTALL_HINT)
+
+    def _say_once(self, key, msg):
+        if key not in self._said:
+            self._said.add(key)
+            print(msg)
+
+    # ── public entry: one watchdog tick, never raises ───────────────────────
+    def ensure(self):
+        if os.name != 'nt' or self.backend == "off":
+            return
+        if self._tether is None and self._wfd is None:
+            return
+        if not (8 <= len(self.password) <= 63 and self.password.isascii()):
+            self._say_once("pw", "[Hotspot] The password must be 8-63 ASCII characters; "
+                                 "hotspot control is disabled.")
+            return
+        try:
+            asyncio.run(self._tick())
+        except Exception as exc:
+            self._say_once(f"err:{exc}",
+                           f"[Hotspot] Could not manage the hotspot ({exc}). "
+                           "The stream keeps using whatever network is already up.")
+
+    async def _tick(self):
+        # Our Wi-Fi Direct AP is up: leave it completely alone. (Starting Mobile
+        # Hotspot now would take precedence over it and tear it down.)
+        if self._wfd_pub is not None:
+            if int(self._wfd_pub.status) == _WFD_STARTED:
+                self._report_wfd_ips()
+                return
+            print("[Hotspot] The Wi-Fi Direct AP stopped unexpectedly; starting it again.")
+            self._wfd_pub = None
+
+        running = False
+        if self.backend in ("auto", "mobile_hotspot") and self._tether is not None:
+            profile = self._pick_profile()
+            if profile is not None:
+                running = await self._mobile(profile)
+            elif self.backend == "mobile_hotspot":
+                self._say_once("noprofile",
+                               "[Hotspot] Mobile Hotspot needs an existing connection to attach to, "
+                               "and there is none. HOTSPOT_BACKEND = \"auto\" or \"wifi_direct\" "
+                               "runs without one.")
+        if not running and self.backend in ("auto", "wifi_direct"):
+            await self._start_wifi_direct()
+
+    # ── Mobile Hotspot ──────────────────────────────────────────────────────
+    def _pick_profile(self):
+        """Read-only: which connection the hotspot would be attached to."""
+        NetworkInformation = self._tether[0]
+        inet = NetworkInformation.get_internet_connection_profile()
+        if inet is not None:
+            return inet
+        for p in list(NetworkInformation.get_connection_profiles()):
+            try:
+                if int(p.get_network_connectivity_level()) >= _CONN_LOCAL_ACCESS:
+                    return p
+            except Exception:
+                continue
+        return None
+
+    async def _mobile(self, profile):
+        """True when a Mobile Hotspot is (now) running or on its way up."""
+        _, Manager, Band = self._tether
+        mgr = Manager.create_from_connection_profile(profile)
+        state = int(mgr.tethering_operational_state)
+
+        if state == _TETHER_ON:
+            # Already up (ours or the user's): do not touch it, whatever its settings.
+            cfg = mgr.get_current_access_point_configuration()
+            if cfg.ssid != self.ssid:
+                self._say_once("cfgdiff",
+                               f"[Hotspot] A hotspot is already running as '{cfg.ssid}', not '{self.ssid}'. "
+                               "Leaving it untouched (turn it off to let this script start its own).")
+            return True
+        if state == _TETHER_IN_TRANSITION:
+            return True                       # Windows is mid-change; check again next tick
+
+        cfg = mgr.get_current_access_point_configuration()
+        band = _HS_BAND.get(self.band, 0)
+        if band and not cfg.is_band_supported(Band(band)):
+            self._say_once("band", f"[Hotspot] This adapter can't pick band {self.band}; using auto.")
+            band = 0
+        cfg.ssid = self.ssid
+        cfg.passphrase = self.password
+        cfg.band = Band(band)
+        await mgr.configure_access_point_async(cfg)
+        res = await mgr.start_tethering_async()
+        if int(res.status) != _TETHER_OK:
+            self._say_once(f"start{int(res.status)}",
+                           f"[Hotspot] Mobile Hotspot would not start: status {int(res.status)} "
+                           f"{res.additional_error_message}")
+            return False
+        try:
+            # Windows 10 2004+: stop the "off 5 min after the last client leaves" timer.
+            await mgr.disable_no_connections_timeout_async()
+        except Exception:
+            pass
+        print(f"[Hotspot] Mobile Hotspot started: SSID '{self.ssid}', band {self.band}")
         return True
 
-    try:
-        driver_info = subprocess.run(
-            ["netsh", "wlan", "show", "drivers"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        driver_out = (driver_info.stdout or "") + (driver_info.stderr or "")
-        if "Hosted network supported  : No" in driver_out or "Hosted network supported : No" in driver_out:
-            print("[Hotspot] This adapter does not expose the netsh hostednetwork API.")
-            print(f"[Hotspot] Use Windows 'Mobile hotspot' manually, then connect to SSID '{WIFI_SSID}' with password '{WIFI_PASS}'.")
-            print("[Hotspot] Discovery will continue; the ESP joins the already-running hotspot.")
-            return True
-    except Exception:
-        pass
+    # ── Wi-Fi Direct legacy AP ──────────────────────────────────────────────
+    async def _start_wifi_direct(self):
+        if self._wfd is None:
+            self._say_once("nowfd", "[Hotspot] Wi-Fi Direct packages are missing: " + _WINRT_INSTALL_HINT)
+            return False
+        Publisher, Credential = self._wfd
+        pub = Publisher()
+        adv = pub.advertisement
+        adv.is_autonomous_group_owner_enabled = True
+        adv.legacy_settings.is_enabled = True
+        adv.legacy_settings.ssid = self.ssid
+        cred = Credential()
+        cred.password = self.password
+        adv.legacy_settings.passphrase = cred
+        pub.start()
+        for _ in range(24):                  # wait up to ~6 s for it to come up
+            await asyncio.sleep(0.25)
+            st = int(pub.status)
+            if st == _WFD_STARTED:
+                self._wfd_pub = pub
+                print(f"[Hotspot] Wi-Fi Direct AP started: SSID '{self.ssid}' "
+                      "(the driver chooses the channel).")
+                self._report_wfd_ips()
+                return True
+            if st >= 2:                      # Stopped / Aborted
+                break
+        try:
+            pub.stop()                       # only our own failed publisher
+        except Exception:
+            pass
+        self._say_once("wfdfail", "[Hotspot] Wi-Fi Direct AP did not start (the driver may "
+                                  "not support legacy mode, or Mobile Hotspot is in the way).")
+        return False
 
-    try:
-        out = subprocess.run(
-            ["netsh", "wlan", "show", "hostednetwork"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if "Status: Started" in (out.stdout or ""):
-            print(f"[Hotspot] Already running: {WIFI_SSID}")
-            return True
-    except Exception:
-        pass
+    def _report_wfd_ips(self):
+        """Diagnostics only. Windows names its virtual hotspot adapters
+        'Local Area Connection* N'; print what address they ended up with so a
+        missing DHCP lease is obvious (then give the ESP a static IP)."""
+        ips = []
+        try:
+            for name, addrs in psutil.net_if_addrs().items():
+                if name.startswith("Local Area Connection"):
+                    ips += [(name, a.address) for a in addrs if a.family == socket.AF_INET]
+        except Exception:
+            return
+        key = tuple(sorted(ips))
+        if key == self._last_ips:
+            return
+        self._last_ips = key
+        if not ips:
+            print("[Hotspot] Wi-Fi Direct adapter has no IPv4 address yet.")
+            return
+        print("[Hotspot] Wi-Fi Direct adapter address: " + "; ".join(f"{n} = {a}" for n, a in ips))
+        if any(a.startswith("169.254.") for _, a in ips):
+            print("[Hotspot] Only a link-local address, so Windows is not handing out DHCP "
+                  "leases here: give the ESP a static IP in the same 169.254.x.x range.")
 
-    print(f"[Hotspot] Hotspot is expected to be started manually: {WIFI_SSID}")
-    print("[Hotspot] Please enable Windows Mobile hotspot and keep the SSID/password matching the ESP config.")
+
+_hotspot_mgr = None
+
+
+def ensure_wifi_hotspot():
+    """Bring the ESP's network up and keep it up. Safe to call repeatedly."""
+    global _hotspot_mgr
+    if os.name != 'nt':
+        return True
+    if HOTSPOT_BACKEND == "off":
+        if _hotspot_mgr is None:
+            _hotspot_mgr = False
+            print(f"[Hotspot] Automatic hotspot control is off; start a hotspot yourself "
+                  f"(SSID '{WIFI_SSID}', password '{WIFI_PASS}').")
+        return True
+    if _hotspot_mgr is None:
+        _hotspot_mgr = WindowsHotspot(WIFI_SSID, WIFI_PASS, HOTSPOT_BACKEND, HOTSPOT_BAND)
+    _hotspot_mgr.ensure()
     return True
+# <<< WINDOWS HOTSPOT END
 
 # ─────────────────────────────────────────────
 #  TOUCH → MOUSE INJECTION
@@ -1548,9 +1759,10 @@ def discovery_main():
     set_high_priority()
     set_high_resolution_timer()
     set_dpi_aware()
-    # The original, working flow is: user turns on the Windows hotspot manually.
-    # We do not force the unsupported hostednetwork API here.
+    # Brings the hotspot up if needed; also called every HOTSPOT_CHECK_S below
+    # as a watchdog. Never disturbs the PC's current Wi-Fi, never raises.
     ensure_wifi_hotspot()
+    last_hotspot_check = time.time()
 
     manager = mp.Manager()
     claimed_monitors = manager.list()
@@ -1567,6 +1779,10 @@ def discovery_main():
 
     try:
         while True:
+            if time.time() - last_hotspot_check >= HOTSPOT_CHECK_S:
+                last_hotspot_check = time.time()
+                ensure_wifi_hotspot()
+
             # Reap any instance processes that have exited so their IP can
             # be rediscovered / reclaimed if the ESP reboots.
             for ip in list(known_ips.keys()):
