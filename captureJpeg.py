@@ -9,29 +9,13 @@ import psutil
 import ctypes
 import json
 import multiprocessing as mp
-import subprocess
 import threading
-import asyncio
 
 # ─────────────────────────────────────────────
 #  GLOBAL SETTINGS
 # ─────────────────────────────────────────────
 PORT         = 12345
 ESP_W, ESP_H = 320, 240
-WIFI_SSID = "Endmin"
-WIFI_PASS = "987654321"       # 8-63 ASCII characters; must match the ESP config
-
-# The PC brings up the network the ESP joins (Windows only, via WinRT).
-# It never touches the PC's current Wi-Fi: it only starts a hotspot that is not
-# already running, and never stops or restarts one that is.
-#   "auto"           Mobile Hotspot while the PC has a connection to attach it
-#                    to, otherwise a Wi-Fi Direct legacy AP (needs no connection)
-#   "mobile_hotspot" Mobile Hotspot only
-#   "wifi_direct"    Wi-Fi Direct legacy AP only
-#   "off"            do nothing; start a hotspot yourself (the old flow)
-HOTSPOT_BACKEND = "auto"
-HOTSPOT_BAND    = "2.4"       # "2.4" | "5" | "auto" (Mobile Hotspot only)
-HOTSPOT_CHECK_S = 10.0        # watchdog period: restart the hotspot if it went off
 
 # The encoder always targets the max-quality preset; quality still drops
 # automatically when frames exceed the byte budget.
@@ -55,7 +39,7 @@ PREVIEW_W, PREVIEW_H = 480, 360
 
 # Send rate is fixed — not user-adjustable — so the pipeline behaves the
 # same way every time instead of being a variable someone has to tune.
-BASE_FPS = 40
+BASE_FPS = 35
 
 # When the (post-processing) frame is bit-for-bit identical to the last one
 # we sent, nothing is encoded or transmitted. To keep the ESP's stream alive
@@ -94,13 +78,13 @@ DEBUG_SEND_INTERVAL_S = 0.5
 # Diagnostic thresholds
 DIAG_FPS_WARN,  DIAG_FPS_ERR   =  20,    15
 DIAG_JIT_WARN, DIAG_JIT_ERR = 5.0, 10.0
+DIAG_LAT_WARN, DIAG_LAT_ERR = 50.0, 100.0   # end-to-end latency, ms
 DIAG_TEMP_WARN, DIAG_TEMP_ERR  =  70,    85
 DIAG_DEC_WARN,  DIAG_DEC_ERR   =  8000,  15000
 DIAG_DROP_WARN, DIAG_DROP_ERR  =  1,     5
 
 ESP_BEACON_TIMEOUT_S = 150.0
 SEND_RETRY_SLEEP_S   = 0.0005
-UNIX_NICE_LEVEL      = -10
 
 # All instances share one settings file beside this script; the latest save wins.
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
@@ -114,280 +98,25 @@ REDISCOVERY_POLL_S = 2.0
 #  HELPERS & SYSTEM
 # ─────────────────────────────────────────────
 def set_high_resolution_timer():
-    if os.name == 'nt':
-        try: ctypes.windll.winmm.timeBeginPeriod(1)
-        except Exception: pass
+    try: ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception: pass
 
 def reset_resolution_timer():
-    if os.name == 'nt':
-        try: ctypes.windll.winmm.timeEndPeriod(1)
-        except Exception: pass
+    try: ctypes.windll.winmm.timeEndPeriod(1)
+    except Exception: pass
 
 def set_high_priority():
-    # Windows: stay at the default priority class. Setting NORMAL_PRIORITY_CLASS
-    # was a no-op, and raising it would steal CPU from the user's other apps,
-    # which is the opposite of what this script is trying to achieve.
-    if os.name == 'nt':
-        return
-    try:
-        psutil.Process(os.getpid()).nice(UNIX_NICE_LEVEL)
-    except Exception:
-        pass
+    psutil.Process(os.getpid()).nice(psutil.IDLE_PRIORITY_CLASS)
 
-if os.name == 'nt':
-    class _POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 def get_mouse_pos():
-    if os.name == 'nt':
-        pt = _POINT()
-        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-        return pt.x, pt.y
-    return 0, 0
+    pt = _POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
 
 
-# ─────────────────────────────────────────────
-#  WINDOWS HOTSPOT (embedded)
-# ─────────────────────────────────────────────
-# >>> WINDOWS HOTSPOT BEGIN
-# HARD RULE for this whole section: never disturb the PC's current Wi-Fi.
-#   * it only READS the connection list;
-#   * it only ever STARTS a hotspot that is not already running;
-#   * it never stops, restarts or reconfigures a hotspot that is up, never calls
-#     netsh, never touches WLAN profiles or adapters;
-#   * every failure is caught and printed, the stream keeps going regardless.
-# Called from discovery_main(): once at start-up, then every HOTSPOT_CHECK_S as a
-# watchdog (if Windows switches the hotspot off, the next tick starts it again).
-#
-# Two ways to bring the ESP's network up, both through Windows' own WinRT API:
-#   Mobile Hotspot   SSID / password / band are configurable, but Windows only
-#                    allows it while the PC has some connection to attach it to.
-#   Wi-Fi Direct     "legacy AP" mode: the PC becomes a group owner that a plain
-#                    Wi-Fi client (the ESP) joins with SSID + password. Needs no
-#                    existing connection. The API has no band setting, the
-#                    driver picks the channel. Mobile Hotspot takes precedence
-#                    over it, so the two are never run together.
-
-_WINRT_INSTALL_HINT = (
-    "pip install winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections "
-    "winrt-Windows.Networking.Connectivity winrt-Windows.Networking.NetworkOperators "
-    "winrt-Windows.Devices.WiFiDirect winrt-Windows.Security.Credentials")
-
-# Enum values from the Windows API (plain integers, so nothing depends on how the
-# Python projection spells the members).
-_HS_BAND = {"auto": 0, "2.4": 1, "5": 2}    # TetheringWiFiBand
-_TETHER_ON = 1                              # TetheringOperationalState.On
-_TETHER_IN_TRANSITION = 3                   # TetheringOperationalState.InTransition
-_TETHER_OK = 0                              # TetheringOperationStatus.Success
-_CONN_LOCAL_ACCESS = 1                      # NetworkConnectivityLevel.LocalAccess
-_WFD_STARTED = 1                            # WiFiDirectAdvertisementPublisherStatus.Started
-
-
-class WindowsHotspot:
-    def __init__(self, ssid, password, backend, band):
-        self.ssid, self.password = ssid, password
-        self.backend, self.band = backend, band
-        self._wfd_pub = None        # live Wi-Fi Direct publisher; must stay referenced
-        self._said = set()          # messages already printed once
-        self._last_ips = None
-        self._tether = None         # (NetworkInformation, TetheringManager, TetheringWiFiBand)
-        self._wfd = None            # (WiFiDirectAdvertisementPublisher, PasswordCredential)
-        # Imported lazily so the capture worker processes (spawned from this
-        # module) don't pay for WinRT they never use.
-        try:
-            from winrt.windows.networking.connectivity import NetworkInformation
-            from winrt.windows.networking.networkoperators import (
-                NetworkOperatorTetheringManager, TetheringWiFiBand)
-            self._tether = (NetworkInformation, NetworkOperatorTetheringManager, TetheringWiFiBand)
-        except Exception:
-            pass
-        try:
-            from winrt.windows.devices.wifidirect import WiFiDirectAdvertisementPublisher
-            from winrt.windows.security.credentials import PasswordCredential
-            self._wfd = (WiFiDirectAdvertisementPublisher, PasswordCredential)
-        except Exception:
-            pass
-        if self._tether is None and self._wfd is None:
-            print("[Hotspot] WinRT Python packages are missing, so the hotspot cannot be "
-                  "started from here. Start it manually, or run:\n    " + _WINRT_INSTALL_HINT)
-
-    def _say_once(self, key, msg):
-        if key not in self._said:
-            self._said.add(key)
-            print(msg)
-
-    # ── public entry: one watchdog tick, never raises ───────────────────────
-    def ensure(self):
-        if os.name != 'nt' or self.backend == "off":
-            return
-        if self._tether is None and self._wfd is None:
-            return
-        if not (8 <= len(self.password) <= 63 and self.password.isascii()):
-            self._say_once("pw", "[Hotspot] The password must be 8-63 ASCII characters; "
-                                 "hotspot control is disabled.")
-            return
-        try:
-            asyncio.run(self._tick())
-        except Exception as exc:
-            self._say_once(f"err:{exc}",
-                           f"[Hotspot] Could not manage the hotspot ({exc}). "
-                           "The stream keeps using whatever network is already up.")
-
-    async def _tick(self):
-        # Our Wi-Fi Direct AP is up: leave it completely alone. (Starting Mobile
-        # Hotspot now would take precedence over it and tear it down.)
-        if self._wfd_pub is not None:
-            if int(self._wfd_pub.status) == _WFD_STARTED:
-                self._report_wfd_ips()
-                return
-            print("[Hotspot] The Wi-Fi Direct AP stopped unexpectedly; starting it again.")
-            self._wfd_pub = None
-
-        running = False
-        if self.backend in ("auto", "mobile_hotspot") and self._tether is not None:
-            profile = self._pick_profile()
-            if profile is not None:
-                running = await self._mobile(profile)
-            elif self.backend == "mobile_hotspot":
-                self._say_once("noprofile",
-                               "[Hotspot] Mobile Hotspot needs an existing connection to attach to, "
-                               "and there is none. HOTSPOT_BACKEND = \"auto\" or \"wifi_direct\" "
-                               "runs without one.")
-        if not running and self.backend in ("auto", "wifi_direct"):
-            await self._start_wifi_direct()
-
-    # ── Mobile Hotspot ──────────────────────────────────────────────────────
-    def _pick_profile(self):
-        """Read-only: which connection the hotspot would be attached to."""
-        NetworkInformation = self._tether[0]
-        inet = NetworkInformation.get_internet_connection_profile()
-        if inet is not None:
-            return inet
-        for p in list(NetworkInformation.get_connection_profiles()):
-            try:
-                if int(p.get_network_connectivity_level()) >= _CONN_LOCAL_ACCESS:
-                    return p
-            except Exception:
-                continue
-        return None
-
-    async def _mobile(self, profile):
-        """True when a Mobile Hotspot is (now) running or on its way up."""
-        _, Manager, Band = self._tether
-        mgr = Manager.create_from_connection_profile(profile)
-        state = int(mgr.tethering_operational_state)
-
-        if state == _TETHER_ON:
-            # Already up (ours or the user's): do not touch it, whatever its settings.
-            cfg = mgr.get_current_access_point_configuration()
-            if cfg.ssid != self.ssid:
-                self._say_once("cfgdiff",
-                               f"[Hotspot] A hotspot is already running as '{cfg.ssid}', not '{self.ssid}'. "
-                               "Leaving it untouched (turn it off to let this script start its own).")
-            return True
-        if state == _TETHER_IN_TRANSITION:
-            return True                       # Windows is mid-change; check again next tick
-
-        cfg = mgr.get_current_access_point_configuration()
-        band = _HS_BAND.get(self.band, 0)
-        if band and not cfg.is_band_supported(Band(band)):
-            self._say_once("band", f"[Hotspot] This adapter can't pick band {self.band}; using auto.")
-            band = 0
-        cfg.ssid = self.ssid
-        cfg.passphrase = self.password
-        cfg.band = Band(band)
-        await mgr.configure_access_point_async(cfg)
-        res = await mgr.start_tethering_async()
-        if int(res.status) != _TETHER_OK:
-            self._say_once(f"start{int(res.status)}",
-                           f"[Hotspot] Mobile Hotspot would not start: status {int(res.status)} "
-                           f"{res.additional_error_message}")
-            return False
-        try:
-            # Windows 10 2004+: stop the "off 5 min after the last client leaves" timer.
-            await mgr.disable_no_connections_timeout_async()
-        except Exception:
-            pass
-        print(f"[Hotspot] Mobile Hotspot started: SSID '{self.ssid}', band {self.band}")
-        return True
-
-    # ── Wi-Fi Direct legacy AP ──────────────────────────────────────────────
-    async def _start_wifi_direct(self):
-        if self._wfd is None:
-            self._say_once("nowfd", "[Hotspot] Wi-Fi Direct packages are missing: " + _WINRT_INSTALL_HINT)
-            return False
-        Publisher, Credential = self._wfd
-        pub = Publisher()
-        adv = pub.advertisement
-        adv.is_autonomous_group_owner_enabled = True
-        adv.legacy_settings.is_enabled = True
-        adv.legacy_settings.ssid = self.ssid
-        cred = Credential()
-        cred.password = self.password
-        adv.legacy_settings.passphrase = cred
-        pub.start()
-        for _ in range(24):                  # wait up to ~6 s for it to come up
-            await asyncio.sleep(0.25)
-            st = int(pub.status)
-            if st == _WFD_STARTED:
-                self._wfd_pub = pub
-                print(f"[Hotspot] Wi-Fi Direct AP started: SSID '{self.ssid}' "
-                      "(the driver chooses the channel).")
-                self._report_wfd_ips()
-                return True
-            if st >= 2:                      # Stopped / Aborted
-                break
-        try:
-            pub.stop()                       # only our own failed publisher
-        except Exception:
-            pass
-        self._say_once("wfdfail", "[Hotspot] Wi-Fi Direct AP did not start (the driver may "
-                                  "not support legacy mode, or Mobile Hotspot is in the way).")
-        return False
-
-    def _report_wfd_ips(self):
-        """Diagnostics only. Windows names its virtual hotspot adapters
-        'Local Area Connection* N'; print what address they ended up with so a
-        missing DHCP lease is obvious (then give the ESP a static IP)."""
-        ips = []
-        try:
-            for name, addrs in psutil.net_if_addrs().items():
-                if name.startswith("Local Area Connection"):
-                    ips += [(name, a.address) for a in addrs if a.family == socket.AF_INET]
-        except Exception:
-            return
-        key = tuple(sorted(ips))
-        if key == self._last_ips:
-            return
-        self._last_ips = key
-        if not ips:
-            print("[Hotspot] Wi-Fi Direct adapter has no IPv4 address yet.")
-            return
-        print("[Hotspot] Wi-Fi Direct adapter address: " + "; ".join(f"{n} = {a}" for n, a in ips))
-        if any(a.startswith("169.254.") for _, a in ips):
-            print("[Hotspot] Only a link-local address, so Windows is not handing out DHCP "
-                  "leases here: give the ESP a static IP in the same 169.254.x.x range.")
-
-
-_hotspot_mgr = None
-
-
-def ensure_wifi_hotspot():
-    """Bring the ESP's network up and keep it up. Safe to call repeatedly."""
-    global _hotspot_mgr
-    if os.name != 'nt':
-        return True
-    if HOTSPOT_BACKEND == "off":
-        if _hotspot_mgr is None:
-            _hotspot_mgr = False
-            print(f"[Hotspot] Automatic hotspot control is off; start a hotspot yourself "
-                  f"(SSID '{WIFI_SSID}', password '{WIFI_PASS}').")
-        return True
-    if _hotspot_mgr is None:
-        _hotspot_mgr = WindowsHotspot(WIFI_SSID, WIFI_PASS, HOTSPOT_BACKEND, HOTSPOT_BAND)
-    _hotspot_mgr.ensure()
-    return True
-# <<< WINDOWS HOTSPOT END
 
 # ─────────────────────────────────────────────
 #  TOUCH → MOUSE INJECTION
@@ -480,26 +209,22 @@ WHEEL_DELTA = 120
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
 
-if os.name == 'nt':
-    _ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+_ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
-    class _MOUSEINPUT(ctypes.Structure):
-        _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                    ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                    ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.POINTER(_ULONG_PTR))]
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.POINTER(_ULONG_PTR))]
 
-    class _INPUT(ctypes.Structure):
-        _fields_ = [("type", ctypes.c_ulong), ("mi", _MOUSEINPUT)]
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("mi", _MOUSEINPUT)]
 
-    def _send_mouse(flags, dx=0, dy=0, mouse_data=0):
-        inp = _INPUT(type=0, mi=_MOUSEINPUT(dx, dy, mouse_data, flags, 0, None))
-        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
-else:
-    def _send_mouse(flags, dx=0, dy=0, mouse_data=0):
-        pass
+def _send_mouse(flags, dx=0, dy=0, mouse_data=0):
+    inp = _INPUT(type=0, mi=_MOUSEINPUT(dx, dy, mouse_data, flags, 0, None))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 def set_dpi_aware():
-    if os.name != 'nt' or not SET_DPI_AWARE:
+    if not SET_DPI_AWARE:
         return
     try:
         # PROCESS_PER_MONITOR_DPI_AWARE (Win 8.1+)
@@ -511,8 +236,6 @@ def set_dpi_aware():
             pass
 
 def _virtual_screen():
-    if os.name != 'nt':
-        return 0, 0, 1, 1
     gsm = ctypes.windll.user32.GetSystemMetrics
     return (gsm(SM_XVIRTUALSCREEN), gsm(SM_YVIRTUALSCREEN),
             max(1, gsm(SM_CXVIRTUALSCREEN)), max(1, gsm(SM_CYVIRTUALSCREEN)))
@@ -520,8 +243,6 @@ def _virtual_screen():
 def move_cursor_abs(x, y):
     """Absolute move across the whole virtual desktop, so it works on any
     monitor including ones left of / above the primary (negative coords)."""
-    if os.name != 'nt':
-        return
     vx, vy, vw, vh = _virtual_screen()
     nx = int((x - vx) * 65535 / max(1, vw - 1))
     ny = int((y - vy) * 65535 / max(1, vh - 1))
@@ -915,6 +636,38 @@ def send_frame(sock: socket.socket, target_ip: str, frame_bgr: np.ndarray,
 # ─────────────────────────────────────────────
 #  STATS
 # ─────────────────────────────────────────────
+def total_latency_ms(stats: dict, t_rx: float, grab_ts: list):
+    """End-to-end latency, screen grab on the PC -> frame finished on the ESP
+    panel, in ms. No clock is shared between the two machines:
+
+      * the ESP says which frame id it last put on the panel (LF) and how long
+        before sending the stats packet that happened (LD, us);
+      * the PC knows when it grabbed that frame (grab_ts[LF]) and when the stats
+        packet arrived (t_rx);
+      * the ESP echoes the PC's ping timestamp (PT) with how long it held it
+        (PD, us), giving the round trip; half of it stands in for the one-way
+        trip the stats packet itself took.
+
+    total = (t_rx - t_grab) - LD - RTT/2.   None when there is no valid sample
+    (old firmware, no frame shown yet, or a stale/implausible reading)."""
+    try:
+        lf = int(stats["LF"]) & 0xFF
+        ld = int(stats["LD"])
+        pt = int(stats["PT"])
+        pd = int(stats["PD"])
+    except (KeyError, ValueError):
+        return None
+    t_grab = grab_ts[lf]
+    if t_grab <= 0.0:
+        return None
+    rtt_us = (((int(t_rx * 1e6) - pt) & 0xFFFFFFFF) - pd)
+    if not (0 <= rtt_us < 1_000_000):
+        return None
+    total_s = (t_rx - t_grab) - ld / 1e6 - rtt_us / 2e6
+    if not (0.0 < total_s < 1.0):
+        return None
+    return total_s * 1000.0
+
 def parse_esp_stats(raw: str) -> dict:
     return {k.strip(): v.strip() for token in raw.split('|') if ':' in token for k, _, v in [token.partition(':')]}
 
@@ -1044,6 +797,7 @@ class LatestGrabber(threading.Thread):
         self._seq = 0
         self._raw = None
         self._mon = None
+        self._ts = 0.0            # perf_counter() when the stored frame was grabbed
         self._interval = 1.0 / BASE_FPS
         self._run = True
 
@@ -1060,7 +814,7 @@ class LatestGrabber(threading.Thread):
         with self._cv:
             if self._raw is None:
                 self._cv.wait(timeout)
-            return self._seq, self._mon, self._raw
+            return self._seq, self._mon, self._raw, self._ts
 
     def stop(self):
         self._run = False
@@ -1087,6 +841,7 @@ class LatestGrabber(threading.Thread):
                 with self._cv:
                     if mon is self._monitor:   # monitor not switched mid-grab
                         self._raw, self._mon = small, mon
+                        self._ts = t0
                         self._seq += 1
                         self._cv.notify_all()
                 # Paced, not flat out: never grab faster than the main loop
@@ -1176,7 +931,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
     m_left, m_top, m_w, m_h = monitor_info.get("left", 0), monitor_info.get("top", 0), monitor_info.get("width", ESP_W), monitor_info.get("height", ESP_H)
 
-    esp_state = {"stats": {}, "dirty": False, "ts": 0.0, "n": 0}   # dirty = new ESP stats packet since last overlay draw
+    esp_state = {"stats": {}, "dirty": False, "ts": 0.0, "n": 0, "lat_ms": None}   # dirty = new ESP stats packet since last overlay draw
+    grab_ts = [0.0] * 256     # frame id -> perf_counter() at capture, for the end-to-end latency probe
     last_debug_send = 0.0
     last_touch_send = 0.0
     last_frame_bytes = {"bytes": 0, "encode_s": 0.0, "send_s": 0.0, "auto_pacing_s": 0.0, "paced_frames": 0, "send_interval_s": 0.0, "quality_fallback": 0, "frame_quality": 0}
@@ -1225,10 +981,6 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
     last_debug_state = None
     last_cap_err_print = 0.0
 
-    # ── Per-stage profiler (printed once a second to the console) ──
-    prof = {"grab": 0.0, "resize": 0.0, "cmp_enc_send": 0.0, "preview": 0.0, "key": 0.0,
-            "top": 0.0, "pre": 0.0, "over": 0.0, "n": 0}
-
     def drain_socket():
         """Read every pending packet. Called from the socket-wait, so it runs
         the moment something arrives rather than once per frame."""
@@ -1241,9 +993,12 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 # e.g. WSAECONNRESET from an ICMP unreachable; nothing to read.
                 return
             if len(data) > 2 and data[0] == 0xAB:
-                esp_state["stats"] = parse_esp_stats(data[2:].decode('utf-8', errors='ignore'))
+                t_rx = time.perf_counter()
+                stats = parse_esp_stats(data[2:].decode('utf-8', errors='ignore'))
+                esp_state["stats"] = stats
+                esp_state["lat_ms"] = total_latency_ms(stats, t_rx, grab_ts)
                 esp_state["dirty"] = True
-                esp_state["ts"] = time.perf_counter()
+                esp_state["ts"] = t_rx
                 esp_state["n"] += 1
             elif len(data) == 9 and data[0] == 0xAA and data[1] == 0xDD:
                 if touch_state == 1:
@@ -1278,10 +1033,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
     try:
         while True:
-            t_top = time.perf_counter()
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1: break
             t_start = time.perf_counter()
-            prof["top"] += t_start - t_top
             frame_interval = 1.0 / (IDLE_FPS if idle_mode else BASE_FPS)
             deadline = max(prev_deadline + frame_interval, t_start)
             prev_deadline = deadline
@@ -1335,7 +1088,10 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
             if time.time() - last_debug_send > DEBUG_SEND_INTERVAL_S:
                 esp_debug_flag = 1 if debug_state == 1 else 0
-                _send_udp(sock, bytes([0xAA, 0xCC, 0x01, esp_debug_flag]), (target_ip, PORT))
+                # Trailing 4 bytes: our clock in us, echoed back by the ESP so
+                # the latency probe can measure the round trip.
+                ping_us = int(time.perf_counter() * 1e6) & 0xFFFFFFFF
+                _send_udp(sock, bytes([0xAA, 0xCC, 0x01, esp_debug_flag]) + ping_us.to_bytes(4, 'big'), (target_ip, PORT))
                 last_debug_send = time.time()
 
             # ── Capture on demand + shrink immediately ──
@@ -1344,11 +1100,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             # are resized to the *rotated* target shape (240x320) so one cheap
             # rotate of the small image finishes the job.
             frame_small = None
-            _p0 = _p1 = _p2 = time.perf_counter()
-            prof["pre"] += _p0 - t_start
             try:
-                g_seq, _g_mon, g_small = grabber.latest()
-                _p1 = time.perf_counter()
+                g_seq, _g_mon, g_small, g_ts = grabber.latest()
                 if g_small is None:
                     raise RuntimeError("no frame captured yet")
                 portrait = m_h > m_w
@@ -1388,7 +1141,6 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 if portrait:
                     small = cv2.rotate(small, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 frame_small = small
-                _p2 = time.perf_counter()
             except Exception as exc:
                 # A failed grab (secure desktop, display change...) must not
                 # kill the loop — the window still has to keep pumping events.
@@ -1423,6 +1175,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                         s = sharpen_steps * 0.1
                         resized = cv2.addWeighted(resized, 1.0 + s, cv2.GaussianBlur(resized, (0,0), 0.3 + s*0.35), -s, 0)
 
+                    grab_ts[frame_id_box[0] & 0xFF] = g_ts     # the id send_frame is about to use
                     last_frame_bytes = send_frame(sock, target_ip, resized, current_qual, sub_flag,
                                                   send_buf, send_view, frame_id_box, prev_send_end)
                     last_send_ts = time.perf_counter()
@@ -1491,7 +1244,6 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                             under_threshold_streak = 0
                     # ─────────────────────────────────────────────
 
-            _p3 = time.perf_counter()
             # ── Loop / send FPS (1-second window) ──
             loop_counter += 1
             now_fps = time.perf_counter()
@@ -1502,14 +1254,6 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 skipped_last_s  = skip_counter
                 loop_counter = send_counter = skip_counter = 0
                 fps_last_ts = now_fps
-                if prof["n"]:
-                    n = prof["n"]
-                    print(f"[Prof {target_ip}] per-iter ms: grab {prof['grab']/n*1e3:.2f} | "
-                          f"resize+cursor {prof['resize']/n*1e3:.2f} | cmp+enc+send {prof['cmp_enc_send']/n*1e3:.2f} | "
-                          f"preview {prof['preview']/n*1e3:.2f} | waitKey {prof['key']/n*1e3:.2f} | "
-                          f"winprop {prof['top']/n*1e3:.2f} | pre {prof['pre']/n*1e3:.2f} | wait-overshoot {prof['over']/n*1e3:.2f}  "
-                          f"(loop {pc_fps_actual:.1f} fps, sent {send_fps_actual:.1f}, skipped {skipped_last_s})")
-                    for k in prof: prof[k] = 0 if k == "n" else 0.0
 
             # ─────────────────────────────────────────────
             #  PREVIEW (PREVIEW_FPS) + DEBUG OVERLAYS
@@ -1560,6 +1304,13 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                         esp_state["dirty"] = False
                         sram_str  = latest_esp_stats.get('SRAM',  '?/?')
                         psram_str = latest_esp_stats.get('PSRAM', '?/?')
+                        lat_ms = esp_state["lat_ms"]
+                        if lat_ms is None:
+                            lat_txt, lat_col, lat_ratio = "-", UI_LABEL_COL, None
+                        else:
+                            lat_txt   = f"{lat_ms:.0f}ms"
+                            lat_col   = _diag_color(str(lat_ms), DIAG_LAT_WARN, DIAG_LAT_ERR)
+                            lat_ratio = _pct_ratio(str(lat_ms), 0, 100)
 
                         cv2.putText(overlay, target_ip, (10, 18), UI_FONT, 0.5, UI_TITLE_COL, 1, cv2.LINE_AA)
                         # Diagnostic: how long since the last ESP stats packet
@@ -1592,10 +1343,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                              _pct_ratio(latest_esp_stats.get('CPU1', '0'), 0, 100)),
                             ("SRAM",  sram_str,                                          _mem_color(sram_str), None),
                             ("PSRAM", psram_str,                                        _mem_color(psram_str), None),
-                            ("RAW",   f"{frame_byte_count}B",                            size_col,
-                             _pct_ratio(str(frame_byte_count), 0, QUALITY_BYTE_THRESHOLD)),
-                            ("AVG",   f"{avg_bytes_i}B",                                 UI_ACCENT,
-                             _pct_ratio(str(avg_bytes_i), 0, QUALITY_BYTE_THRESHOLD)),
+                            ("LATENCY", lat_txt,                                         lat_col, lat_ratio),
                             ("QUALITY", f"{current_qual}",                               (255, 255, 255),
                              _pct_ratio(str(current_qual), 0, 95)),
                         ]
@@ -1697,15 +1445,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
             # waitKey must run every iteration or the window stops handling
             # events, even on iterations where nothing was redrawn.
-            _p4 = time.perf_counter()
             if cv2.waitKey(1) & 0xFF == ord('q'): break
-            _p5 = time.perf_counter()
-            prof["grab"] += _p1 - _p0
-            prof["resize"] += _p2 - _p1
-            prof["cmp_enc_send"] += _p3 - _p2
-            prof["preview"] += _p4 - _p3
-            prof["key"] += _p5 - _p4
-            prof["n"] += 1
 
             # ── Frame clock ──
             # Everything above is "work". Whatever is left of this frame's slot
@@ -1715,7 +1455,6 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             work_s = t_work_end - t_start
             wait_until(deadline)
             last_wait_s = max(0.0, time.perf_counter() - t_work_end)
-            prof["over"] += max(0.0, time.perf_counter() - deadline)
 
     except KeyboardInterrupt: pass
     finally:
@@ -1759,10 +1498,6 @@ def discovery_main():
     set_high_priority()
     set_high_resolution_timer()
     set_dpi_aware()
-    # Brings the hotspot up if needed; also called every HOTSPOT_CHECK_S below
-    # as a watchdog. Never disturbs the PC's current Wi-Fi, never raises.
-    ensure_wifi_hotspot()
-    last_hotspot_check = time.time()
 
     manager = mp.Manager()
     claimed_monitors = manager.list()
@@ -1779,10 +1514,6 @@ def discovery_main():
 
     try:
         while True:
-            if time.time() - last_hotspot_check >= HOTSPOT_CHECK_S:
-                last_hotspot_check = time.time()
-                ensure_wifi_hotspot()
-
             # Reap any instance processes that have exited so their IP can
             # be rediscovered / reclaimed if the ESP reboots.
             for ip in list(known_ips.keys()):

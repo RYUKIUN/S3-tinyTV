@@ -76,6 +76,14 @@ volatile uint32_t g_presentedFrames = 0;
 volatile uint32_t g_abortedFrames   = 0;
 volatile uint32_t g_networkDrops    = 0;
 
+// Latency probe (see network.cpp stats packet). Written by displayTask /
+// networkTask, read by networkTask.
+volatile uint32_t g_presUs          = 0;  // esp_timer µs (low 32 bits) when the last frame finished on the panel
+volatile uint8_t  g_presFrameId     = 0;  // PC frame id of that frame
+volatile uint32_t g_pingT1          = 0;  // PC timestamp (µs) from the last control packet, echoed back untouched
+volatile uint32_t g_pingRxUs        = 0;  // esp_timer µs (low 32 bits) when that packet arrived
+volatile bool     g_pingValid       = false;
+
 // ─────────────────────────────────────────────
 //  GLOBAL STATE DEFINITIONS
 // ─────────────────────────────────────────────

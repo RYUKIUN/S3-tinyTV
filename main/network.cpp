@@ -6,6 +6,7 @@
 #include "driver/temperature_sensor.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 /*
  * REBASE NOTE: only two things changed here vs. the Arduino version —
@@ -194,7 +195,17 @@ void networkTask(void*) {
         g_remoteAddrValid = true;
 
         if (rxBuf[1] == 0xCC) {
-            if (n >= 4 && rxBuf[2] == 0x01) debugEnabled = (rxBuf[3] == 1);
+            if (n >= 4 && rxBuf[2] == 0x01) {
+                debugEnabled = (rxBuf[3] == 1);
+                // Optional 4-byte PC timestamp (big-endian µs). Kept verbatim
+                // and echoed in the stats packet so the PC can measure RTT.
+                if (n >= 8) {
+                    g_pingT1 = ((uint32_t)rxBuf[4] << 24) | ((uint32_t)rxBuf[5] << 16) |
+                               ((uint32_t)rxBuf[6] << 8)  |  (uint32_t)rxBuf[7];
+                    g_pingRxUs = (uint32_t)esp_timer_get_time();
+                    g_pingValid = true;
+                }
+            }
 #if TOUCH_FEATURE_ENABLED
             if (n >= 4 && rxBuf[2] == 0x02) g_touchEnabled = (rxBuf[3] == 1);
 #endif
@@ -328,15 +339,38 @@ void networkTask(void*) {
             uint32_t cpu1 = (totalUs == 0 || idleDelta1 >= totalUs)
                             ? 0 : (100u - idleDelta1 * 100u / totalUs);
 
+            // Latency probe fields. LF/LD: last frame id on the panel and the
+            // µs since it finished. PT/PD: PC ping timestamp and µs it waited
+            // here. Both ages are measured right now, at send time.
+            uint8_t  lf;
+            uint32_t presUs;
+            do {                                   // consistent (id, time) pair
+                lf     = g_presFrameId;
+                presUs = g_presUs;
+            } while (lf != g_presFrameId);
+            uint32_t nowUs = (uint32_t)esp_timer_get_time();
+            uint32_t ld    = nowUs - presUs;
+            uint32_t pd    = nowUs - g_pingRxUs;
+            const bool probe = g_pingValid && g_presentedFrames > 0;
+
             snprintf(debugBuf, sizeof(debugBuf),
                 "%c%cFPS:%.1f|TEMP:%.1f|JIT:%.1f|DEC:%lu|DROP:%lu|ABRT:%lu"
-                "|SRAM:%lu/%lu|PSRAM:%lu/%lu|CPU0:%lu|CPU1:%lu",
+                "|SRAM:%lu/%lu|PSRAM:%lu/%lu|CPU0:%lu|CPU1:%lu"
+                "|LF:%u|LD:%lu|PT:%lu|PD:%lu",
                 0xAB, 0xCD,
                 fps, tempC, stat_jitter,
                 decUs, networkDrops, aborted,
                 freeSRAM / 1024, totalSRAM / 1024,
                 freePSR  / 1024, totalPSR  / 1024,
-                cpu0, cpu1);
+                cpu0, cpu1,
+                probe ? (unsigned)lf : 0u,
+                probe ? (unsigned long)ld : 0ul,
+                probe ? (unsigned long)g_pingT1 : 0ul,
+                probe ? (unsigned long)pd : 0ul);
+            if (!probe) {                          // tell the PC there is no sample
+                char* p = strstr(debugBuf, "|LF:");
+                if (p) *p = '\0';
+            }
 
             sendto(g_sock, debugBuf, strlen(debugBuf), 0,
                    (struct sockaddr*)&g_remoteAddr, sizeof(g_remoteAddr));

@@ -101,6 +101,7 @@ DEBUG_SEND_INTERVAL_S = 0.5
 # Diagnostic thresholds
 DIAG_FPS_WARN,  DIAG_FPS_ERR   =  20,    15
 DIAG_JIT_WARN, DIAG_JIT_ERR = 5.0, 10.0
+DIAG_LAT_WARN, DIAG_LAT_ERR = 50.0, 100.0   # end-to-end latency, ms
 DIAG_TEMP_WARN, DIAG_TEMP_ERR  =  70,    85
 DIAG_DEC_WARN,  DIAG_DEC_ERR   =  8000,  15000
 DIAG_DROP_WARN, DIAG_DROP_ERR  =  1,     5
@@ -812,6 +813,38 @@ def send_frame(sock: socket.socket, target_ip: str, frame_bgr: np.ndarray,
 # ─────────────────────────────────────────────
 #  STATS
 # ─────────────────────────────────────────────
+def total_latency_ms(stats: dict, t_rx: float, grab_ts: list):
+    """End-to-end latency, screen grab on the PC -> frame finished on the ESP
+    panel, in ms. No clock is shared between the two machines:
+
+      * the ESP says which frame id it last put on the panel (LF) and how long
+        before sending the stats packet that happened (LD, us);
+      * the PC knows when it grabbed that frame (grab_ts[LF]) and when the stats
+        packet arrived (t_rx);
+      * the ESP echoes the PC's ping timestamp (PT) with how long it held it
+        (PD, us), giving the round trip; half of it stands in for the one-way
+        trip the stats packet itself took.
+
+    total = (t_rx - t_grab) - LD - RTT/2.   None when there is no valid sample
+    (old firmware, no frame shown yet, or a stale/implausible reading)."""
+    try:
+        lf = int(stats["LF"]) & 0xFF
+        ld = int(stats["LD"])
+        pt = int(stats["PT"])
+        pd = int(stats["PD"])
+    except (KeyError, ValueError):
+        return None
+    t_grab = grab_ts[lf]
+    if t_grab <= 0.0:
+        return None
+    rtt_us = (((int(t_rx * 1e6) - pt) & 0xFFFFFFFF) - pd)
+    if not (0 <= rtt_us < 1_000_000):
+        return None
+    total_s = (t_rx - t_grab) - ld / 1e6 - rtt_us / 2e6
+    if not (0.0 < total_s < 1.0):
+        return None
+    return total_s * 1000.0
+
 def parse_esp_stats(raw: str) -> dict:
     return {k.strip(): v.strip() for token in raw.split('|') if ':' in token for k, _, v in [token.partition(':')]}
 
@@ -941,6 +974,7 @@ class LatestGrabber(threading.Thread):
         self._seq = 0
         self._raw = None
         self._mon = None
+        self._ts = 0.0            # perf_counter() when the stored frame was grabbed
         self._interval = 1.0 / BASE_FPS
         self._run = True
 
@@ -957,7 +991,7 @@ class LatestGrabber(threading.Thread):
         with self._cv:
             if self._raw is None:
                 self._cv.wait(timeout)
-            return self._seq, self._mon, self._raw
+            return self._seq, self._mon, self._raw, self._ts
 
     def stop(self):
         self._run = False
@@ -984,6 +1018,7 @@ class LatestGrabber(threading.Thread):
                 with self._cv:
                     if mon is self._monitor:   # monitor not switched mid-grab
                         self._raw, self._mon = small, mon
+                        self._ts = t0
                         self._seq += 1
                         self._cv.notify_all()
                 # Paced, not flat out: never grab faster than the main loop
@@ -1073,7 +1108,8 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
     m_left, m_top, m_w, m_h = monitor_info.get("left", 0), monitor_info.get("top", 0), monitor_info.get("width", ESP_W), monitor_info.get("height", ESP_H)
 
-    esp_state = {"stats": {}, "dirty": False, "ts": 0.0, "n": 0}   # dirty = new ESP stats packet since last overlay draw
+    esp_state = {"stats": {}, "dirty": False, "ts": 0.0, "n": 0, "lat_ms": None}   # dirty = new ESP stats packet since last overlay draw
+    grab_ts = [0.0] * 256     # frame id -> perf_counter() at capture, for the end-to-end latency probe
     last_debug_send = 0.0
     last_touch_send = 0.0
     last_frame_bytes = {"bytes": 0, "encode_s": 0.0, "send_s": 0.0, "auto_pacing_s": 0.0, "paced_frames": 0, "send_interval_s": 0.0, "quality_fallback": 0, "frame_quality": 0}
@@ -1138,9 +1174,12 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                 # e.g. WSAECONNRESET from an ICMP unreachable; nothing to read.
                 return
             if len(data) > 2 and data[0] == 0xAB:
-                esp_state["stats"] = parse_esp_stats(data[2:].decode('utf-8', errors='ignore'))
+                t_rx = time.perf_counter()
+                stats = parse_esp_stats(data[2:].decode('utf-8', errors='ignore'))
+                esp_state["stats"] = stats
+                esp_state["lat_ms"] = total_latency_ms(stats, t_rx, grab_ts)
                 esp_state["dirty"] = True
-                esp_state["ts"] = time.perf_counter()
+                esp_state["ts"] = t_rx
                 esp_state["n"] += 1
             elif len(data) == 9 and data[0] == 0xAA and data[1] == 0xDD:
                 if touch_state == 1:
@@ -1232,7 +1271,10 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
 
             if time.time() - last_debug_send > DEBUG_SEND_INTERVAL_S:
                 esp_debug_flag = 1 if debug_state == 1 else 0
-                _send_udp(sock, bytes([0xAA, 0xCC, 0x01, esp_debug_flag]), (target_ip, PORT))
+                # Trailing 4 bytes: our clock in us, echoed back by the ESP so
+                # the latency probe can measure the round trip.
+                ping_us = int(time.perf_counter() * 1e6) & 0xFFFFFFFF
+                _send_udp(sock, bytes([0xAA, 0xCC, 0x01, esp_debug_flag]) + ping_us.to_bytes(4, 'big'), (target_ip, PORT))
                 last_debug_send = time.time()
 
             # ── Capture on demand + shrink immediately ──
@@ -1244,7 +1286,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
             _p0 = _p1 = _p2 = time.perf_counter()
             prof["pre"] += _p0 - t_start
             try:
-                g_seq, _g_mon, g_small = grabber.latest()
+                g_seq, _g_mon, g_small, g_ts = grabber.latest()
                 _p1 = time.perf_counter()
                 if g_small is None:
                     raise RuntimeError("no frame captured yet")
@@ -1320,6 +1362,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                         s = sharpen_steps * 0.1
                         resized = cv2.addWeighted(resized, 1.0 + s, cv2.GaussianBlur(resized, (0,0), 0.3 + s*0.35), -s, 0)
 
+                    grab_ts[frame_id_box[0] & 0xFF] = g_ts     # the id send_frame is about to use
                     last_frame_bytes = send_frame(sock, target_ip, resized, current_qual, sub_flag,
                                                   send_buf, send_view, frame_id_box, prev_send_end)
                     last_send_ts = time.perf_counter()
@@ -1457,6 +1500,13 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                         esp_state["dirty"] = False
                         sram_str  = latest_esp_stats.get('SRAM',  '?/?')
                         psram_str = latest_esp_stats.get('PSRAM', '?/?')
+                        lat_ms = esp_state["lat_ms"]
+                        if lat_ms is None:
+                            lat_txt, lat_col, lat_ratio = "-", UI_LABEL_COL, None
+                        else:
+                            lat_txt   = f"{lat_ms:.0f}ms"
+                            lat_col   = _diag_color(str(lat_ms), DIAG_LAT_WARN, DIAG_LAT_ERR)
+                            lat_ratio = _pct_ratio(str(lat_ms), 0, 100)
 
                         cv2.putText(overlay, target_ip, (10, 18), UI_FONT, 0.5, UI_TITLE_COL, 1, cv2.LINE_AA)
                         # Diagnostic: how long since the last ESP stats packet
@@ -1489,10 +1539,7 @@ def esp_instance_main(target_ip: str, claimed_monitors, instance_lock):
                              _pct_ratio(latest_esp_stats.get('CPU1', '0'), 0, 100)),
                             ("SRAM",  sram_str,                                          _mem_color(sram_str), None),
                             ("PSRAM", psram_str,                                        _mem_color(psram_str), None),
-                            ("RAW",   f"{frame_byte_count}B",                            size_col,
-                             _pct_ratio(str(frame_byte_count), 0, QUALITY_BYTE_THRESHOLD)),
-                            ("AVG",   f"{avg_bytes_i}B",                                 UI_ACCENT,
-                             _pct_ratio(str(avg_bytes_i), 0, QUALITY_BYTE_THRESHOLD)),
+                            ("LATENCY", lat_txt,                                         lat_col, lat_ratio),
                             ("QUALITY", f"{current_qual}",                               (255, 255, 255),
                              _pct_ratio(str(current_qual), 0, 95)),
                         ]

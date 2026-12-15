@@ -44,7 +44,7 @@
 #define WIFI_PASS  "987654321"
 
 // Maximum WiFi transmit power in 0.25 dBm units (80 = 20 dBm requested).
-#define WIFI_TX_POWER  80
+#define WIFI_TX_POWER  20
 
 // Hostname the ESP advertises on the network and uses for OTA discovery.
 #define OTA_HOSTNAME  "esp32s3-display"
@@ -334,6 +334,17 @@ extern volatile uint32_t g_avgDecodeUs;
 extern volatile uint32_t g_presentedFrames;
 extern volatile uint32_t g_abortedFrames;
 extern volatile uint32_t g_networkDrops;
+
+// ── Latency probe ─────────────────────────────────────────────────────────────
+// Clock-free end-to-end latency: the ESP never needs to share a clock with the
+// PC. It reports (a) which PC frame id it last put on the panel and how long ago
+// (g_presUs), and (b) the PC's own ping timestamp echoed back with the time it
+// sat on the ESP (g_pingT1 / g_pingRxUs), from which the PC derives RTT.
+extern volatile uint32_t g_presUs;
+extern volatile uint8_t  g_presFrameId;
+extern volatile uint32_t g_pingT1;
+extern volatile uint32_t g_pingRxUs;
+extern volatile bool     g_pingValid;
 
 // ── Streaming / WiFi state ────────────────────────────────────────────────────
 extern volatile bool     g_streaming;        // true once first full frame decoded

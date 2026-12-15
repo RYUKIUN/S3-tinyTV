@@ -1,6 +1,7 @@
 #include "display.h"
 #include "esp_task_wdt.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
 
 LGFX lcd;
@@ -82,6 +83,7 @@ void displayTask(void*) {
     DisplayMsg dmsg;
     bool dmaPending    = false;  // true while a pushPixelsDMA transfer is in flight
     uint8_t dmaBufferIdx = 0xFF;
+    uint8_t dmaFrameId   = 0;     // PC frame id of the transfer in flight
     bool overlayVisible = false;
     uint32_t lastOverlayMs = 0;
     while (true) {
@@ -106,6 +108,10 @@ void displayTask(void*) {
                          dmaBufferIdx);
             }
             dmaBufferIdx = 0xFF;
+            // Frame is fully on the panel now. Timestamp first, id second: the
+            // reader re-checks the id so it never pairs a new id with an old time.
+            g_presUs      = (uint32_t)esp_timer_get_time();
+            g_presFrameId = dmaFrameId;
             g_presentedFrames = g_presentedFrames + 1;
             overlayVisible = false;
             esp_task_wdt_reset();
@@ -133,6 +139,7 @@ void displayTask(void*) {
             lcd.setAddrWindow(0, 0, SCREEN_W, SCREEN_H);
             lcd.pushPixelsDMA(frameFb[dmsg.bufSet], SCREEN_W * SCREEN_H);
             dmaBufferIdx = dmsg.bufSet;
+            dmaFrameId   = dmsg.frameId;
             dmaPending = true;
             continue;  // loop back immediately; don't touch bus until DMA is done
         }
