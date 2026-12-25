@@ -7,7 +7,7 @@ The firmware has moved to pure ESP-IDF (no more Arduino or PlatformIO), and each
 - Builds with `idf.py` or the VS Code ESP-IDF extension
 - Full-frame JPEG streaming with a new decoder (`esp_new_jpeg`)
 - A frame that arrives broken is dropped, and the screen keeps the last good picture
-- OTA updates are now one `curl` command
+- OTA updates use a VS Code task with automatic device discovery
 - Two debug overlays on the PC: ESP stats and PC encoder stats
 - Touch support can be turned off at build time (`TOUCH_FEATURE_ENABLED`)
 - Docs rewritten for the new layout

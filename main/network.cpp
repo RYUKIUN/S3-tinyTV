@@ -116,11 +116,16 @@ void networkTask(void*) {
         return;
     }
     fcntl(g_sock, F_SETFL, O_NONBLOCK);
+    int broadcastEnabled = 1;
+    if (setsockopt(g_sock, SOL_SOCKET, SO_BROADCAST,
+                   &broadcastEnabled, sizeof(broadcastEnabled)) < 0) {
+        ESP_LOGE(TAG, "UDP broadcast could not be enabled; OTA discovery unavailable");
+    }
 
     static uint8_t rxBuf[CHUNK_DATA_SIZE + 16];
     struct sockaddr_in sender;
     socklen_t slen = sizeof(sender);
-    uint32_t lastPktMs = millis(), lastBeaconMs = 0, lastStatMs = 0;
+    uint32_t lastPktMs = millis(), lastBeaconMs = 0, lastOtaBeaconMs = 0, lastStatMs = 0;
     bool droppedFrameActive = false;
     uint8_t droppedFrameId = 0;
 
@@ -147,6 +152,19 @@ void networkTask(void*) {
         enqueueCompletedFrames();
 
         uint32_t nowMs = millis();
+        if ((nowMs - lastOtaBeaconMs) >= 2000) {
+            struct sockaddr_in otaBroadcast = {};
+            otaBroadcast.sin_family      = AF_INET;
+            otaBroadcast.sin_port        = htons(OTA_DISCOVERY_PORT);
+            otaBroadcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+            const char* otaBeacon = "S3OTA";
+            if (sendto(g_sock, otaBeacon, strlen(otaBeacon), 0,
+                       (struct sockaddr*)&otaBroadcast, sizeof(otaBroadcast)) < 0) {
+                ESP_LOGW(TAG, "OTA discovery broadcast failed");
+            }
+            lastOtaBeaconMs = nowMs;
+        }
+
         for (uint8_t i = 0; i < g_numJpegSlots; ++i) {
             JpegFrameSlot& frame = jpegFrames[i];
             if (!frame.receiving ||
@@ -179,8 +197,6 @@ void networkTask(void*) {
                 bc.sin_family         = AF_INET;
                 bc.sin_port           = htons(UDP_PORT);
                 bc.sin_addr.s_addr    = htonl(INADDR_BROADCAST);
-                int so = 1;
-                setsockopt(g_sock, SOL_SOCKET, SO_BROADCAST, &so, sizeof(so));
                 const char* b = "S3READY";
                 sendto(g_sock, b, strlen(b), 0, (struct sockaddr*)&bc, sizeof(bc));
                 lastBeaconMs = millis();

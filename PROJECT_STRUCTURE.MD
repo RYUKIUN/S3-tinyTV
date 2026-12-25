@@ -48,7 +48,7 @@ S3-nextgen jpeg (ESP-IDF)/
 │   ├── sdkconfig.defaults
 │   └── main/ (CMakeLists.txt, test_app_main.c)
 ├── scripts/
-│   └── upload_ota.ps1           (empty placeholder in the repository)
+│   └── upload_ota.ps1           (discovers the ESP and uploads the built firmware)
 ├── managed_components/          (generated: esp_new_jpeg, LovyanGFX — git-ignored)
 └── build/                       (generated build output — git-ignored)
 ```

@@ -40,18 +40,18 @@
 // ── WiFi ──────────────────────────────────────────────────────────────────
 // Your network's credentials. This is the one thing every single person
 // who uses this firmware has to change.
-#define WIFI_SSID  "Endmin"
-#define WIFI_PASS  "987654321"
+#define WIFI_SSID  "syn"
+#define WIFI_PASS  "64SW1073"
 
 // Maximum WiFi transmit power in 0.25 dBm units (80 = 20 dBm requested).
 #define WIFI_TX_POWER  20
 
-// Hostname the ESP advertises on the network and uses for OTA discovery.
+// Stable label for the display/OTA UI.
 #define OTA_HOSTNAME  "esp32s3-display"
 
-// Port the HTTP OTA server listens on (see ota.h). Push a new firmware
-// with:  curl -X POST --data-binary @firmware.bin http://<device-ip>:3232/update
+// HTTP firmware upload and UDP auto-discovery ports.
 #define OTA_HTTP_PORT  3232
+#define OTA_DISCOVERY_PORT  3233
 
 // ── Display selection ────────────────────────────────────────────────────
 // Pick which physical display this firmware drives. Exactly one:

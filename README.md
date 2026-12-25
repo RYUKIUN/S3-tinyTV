@@ -53,7 +53,7 @@ Typical use cases:
 - **Dual-core design** — Core 0 runs network, display DMA, Wi‑Fi watchdog, touch and the OTA server; Core 1 is dedicated to JPEG decoding
 - **Adaptive quality on the PC** — the sender targets a 25,000-byte frame budget at a fixed 50 FPS send rate, drops quality immediately (and harder on repeated overflows) when a frame is too large, and climbs back gently after a cooldown
 - **Clean failure behaviour** — a frame with a missing chunk, bad JPEG markers or a decode error is discarded whole; the panel keeps showing the last good frame instead of corrupt pixels
-- **HTTP OTA updates** — after the first USB flash, push new firmware with a single `curl` command
+- **HTTP OTA updates** — after the first USB flash, build and upload firmware through a VS Code task that auto-discovers the device
 - **XPT2046 touchscreen as a mouse** (Windows sender)
   - tap = left click
   - slide = scroll (vertical and horizontal, "natural" direction by default)
@@ -169,14 +169,13 @@ When touch is enabled, calibration is stored in NVS and reused after power cycle
 
 ### Firmware updates over Wi‑Fi (OTA)
 
-OTA is a small HTTP endpoint (`main/ota.cpp`) that writes into the `app0`/`app1` OTA partition pair:
+OTA is a small HTTP endpoint (`main/ota.cpp`) that writes into the `app0`/`app1` OTA partition pair. The ESP advertises itself on the LAN over UDP, so the upload tool finds it without a manually entered IP.
 
-```sh
-idf.py build
-curl -X POST --data-binary @build/s3_nextgen_jpeg.bin http://<device-ip>:3232/update
-```
+1. Flash the firmware over USB once so the device has the OTA-capable partition table.
+2. Build the project with the ESP-IDF extension's **Build** command.
+3. Run **Terminal → Run Task… → ESP-IDF: Upload OTA (auto-discover)**.
 
-`<device-ip>` is shown on the panel's Wi‑Fi status line and in the serial monitor. The mDNS hostname depends on your OS and network; the plain IP always works. The device reboots automatically when the upload succeeds.
+The task uploads `build/s3_nextgen_jpeg.bin` to a discovered device and the ESP reboots automatically on success. The PC and ESP must be on the same LAN; if Windows Firewall blocks discovery, allow UDP port 3233. The upload script is also available directly as `scripts/upload_ota.ps1`.
 
 ### Run the PC sender
 

@@ -16,7 +16,7 @@ Snapshot of the hardware configuration for release 4.0. The source of truth for 
 | Filesystem | The `spiffs` partition is reserved but not used by the firmware |
 | Console | UART0 at 115200 baud (`CONFIG_ESP_CONSOLE_UART_DEFAULT`). For boards that only expose native USB, switch to `CONFIG_ESP_CONSOLE_USB_CDC` |
 | USB | Used for flashing/console only; not used as a data transport |
-| Upload | First flash over USB (`idf.py -p <PORT> flash`); afterwards HTTP OTA: `curl -X POST --data-binary @build/s3_nextgen_jpeg.bin http://<device-ip>:3232/update` |
+| Upload | First flash over USB; afterwards run the VS Code task `ESP-IDF: Upload OTA (auto-discover)` after building |
 | Task watchdog | 5 s (`CONFIG_ESP_TASK_WDT_TIMEOUT_S`); `displayTask` registers itself |
 
 For a board with different flash/PSRAM, adjust `sdkconfig.defaults` (see README → *If your board isn't N16R8*) and the partition table.

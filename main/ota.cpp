@@ -92,7 +92,13 @@ void otaStart() {
         .handler  = updateHandler,
         .user_ctx = nullptr,
     };
-    httpd_register_uri_handler(server, &updateUri);
+    esp_err_t registerErr = httpd_register_uri_handler(server, &updateUri);
+    if (registerErr != ESP_OK) {
+        ESP_LOGE(TAG, "Could not register OTA endpoint: %s", esp_err_to_name(registerErr));
+        httpd_stop(server);
+        return;
+    }
 
-    ESP_LOGI(TAG, "OTA ready: POST firmware.bin to http://<device-ip>:%d/update", OTA_HTTP_PORT);
+    ESP_LOGI(TAG, "OTA ready: HTTP port %d, UDP discovery port %d",
+             OTA_HTTP_PORT, OTA_DISCOVERY_PORT);
 }
